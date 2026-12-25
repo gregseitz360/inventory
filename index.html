@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-title" content="Inventory">
+<title>Inventory</title>
+<style>
+:root{color-scheme:light dark;--bg:#f2f2f7;--card:#fff;--text:#111;--muted:#666;--accent:#0066cc;--red:#c4221a;--orange:#a85700}
+@media (prefers-color-scheme:dark){:root{--bg:#000;--card:#1c1c1e;--text:#f5f5f7;--muted:#a1a1a6;--accent:#4aa3ff;--red:#ff6961;--orange:#ffab40}}
+body{margin:0;font:16px -apple-system,sans-serif;background:var(--bg);color:var(--text);padding:env(safe-area-inset-top) 16px env(safe-area-inset-bottom)}
+input,button{font:inherit;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #8886;background:var(--card);color:var(--text)}
+input{width:100%;margin:4px 0 12px}
+button{color:var(--accent)}
+.bar{display:flex;gap:8px;margin:8px 0}
+.bar button{flex:1}
+li{list-style:none;background:var(--card);border-radius:10px;padding:12px;margin:8px 0;display:flex;justify-content:space-between;gap:8px}
+ul{padding:0}
+small{display:block;color:var(--muted)}
+small.red{color:var(--red)}
+small.orange{color:var(--orange)}
+dialog{width:min(92vw,420px);border:0;border-radius:16px;background:var(--bg);color:var(--text)}
+#status{color:var(--muted)}
+</style>
+</head>
+<body>
+<h1>Inventory</h1>
+<div class="bar"><button id="add">＋ Add item</button><button id="export">Export CSV</button></div>
+<input id="search" type="search" placeholder="Search">
+<ul id="list"></ul>
+
+<dialog id="editor">
+  <button id="scan">Scan barcode</button>
+  <div id="reader"></div>
+  <p id="status"></p>
+  <label>Barcode<input id="code" inputmode="numeric"></label>
+  <button id="lookup">Look up name</button>
+  <p><label>Name<input id="name"></label></p>
+  <label>Quantity<input id="qty" type="number" min="0" inputmode="numeric"></label>
+  <label>Expires (optional)<input id="exp" type="date"></label>
+  <div class="bar"><button id="cancel">Cancel</button><button id="del">Delete</button><button id="save">Save</button></div>
+</dialog>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const KEY = 'inventory';
+let items = [], editId = null, scanner = null;
+try { items = JSON.parse(localStorage.getItem(KEY)) || []; }
+catch { alert('Saved data could not be read.'); }
+
+function persist() {
+  try { localStorage.setItem(KEY, JSON.stringify(items)); }
+  catch { alert('Could not save. Export a CSV as a backup.'); }
+  render();
+}
+
+function render() {
+  const q = $('search').value.toLowerCase();
+  const today = new Date(); today.setHours(0, 0, 0, 0);
+  $('list').replaceChildren(...items
+    .filter(i => i.name.toLowerCase().includes(q) || i.code.includes(q))
+    .sort((a, b) => (a.exp || '9999').localeCompare(b.exp || '9999'))
+    .map(i => {
+      const li = document.createElement('li'), left = document.createElement('div');
+      const count = document.createElement('b');
+      left.textContent = i.name;
+      if (i.exp) {
+        const s = document.createElement('small');
+        const days = Math.round((new Date(i.exp + 'T00:00') - today) / 864e5);
+        s.textContent = (days < 0 ? 'Expired ' : 'Expires ') + i.exp;
+        s.className = days < 0 ? 'red' : days <= 7 ? 'orange' : '';
+        left.append(s);
+      }
+      count.textContent = '× ' + i.qty;
+      li.append(left, count);
+      li.onclick = () => open(i);
+      return li;
+    }));
+}
+
+function open(i) {
+  editId = i ? i.id : null;
+  $('code').value = i?.code || '';
+  $('name').value = i?.name || '';
+  $('qty').value = i?.qty ?? 1;
+  $('exp').value = i?.exp || '';
+  $('status').textContent = '';
+  $('del').hidden = !i;
+  $('editor').showModal();
+}
+
+async function lookup() {
+  const code = $('code').value.trim();
+  if (!/^\d+$/.test(code)) return;
+  const known = items.find(i => i.code === code && i.id !== editId);
+  if (known) { $('name').value = known.name; return; }
+  $('status').textContent = 'Looking up…';
+  let failed = false, found = '';
+  for (const host of ['world.openfoodfacts.org', 'world.openproductsfacts.org']) {
+    try {
+      const r = await fetch(`https://${host}/api/v2/product/${code}.json?fields=product_name,brands`);
+      if (!r.ok && r.status !== 404) { failed = true; continue; }
+      const p = (await r.json()).product;
+      if (p?.product_name) {
+        const brand = (p.brands || '').split(',')[0];
+        found = p.product_name.toLowerCase().includes(brand.toLowerCase())
+          ? p.product_name : brand + ' ' + p.product_name;
+        break;
+      }
+    } catch { failed = true; }
+  }
+  if ($('code').value.trim() !== code) return;
+  if (found && !$('name').value) $('name').value = found;
+  $('status').textContent = found ? '' : failed ? 'Lookup failed. Try again shortly.' : 'Not found. Type the name.';
+}
+
+async function stopScan() {
+  const s = scanner; scanner = null;
+  if (!s) return;
+  try { await s.stop(); s.clear(); } catch {}
+}
+
+$('scan').onclick = async () => {
+  if (scanner) return;
+  try {
+    const F = Html5QrcodeSupportedFormats;
+    const s = new Html5Qrcode('reader', { formatsToSupport: [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E] });
+    scanner = s;
+    await s.start({ facingMode: 'environment' }, { fps: 10, qrbox: { width: 240, height: 130 } }, code => {
+      if (scanner !== s) return;
+      if ($('code').value && $('code').value !== code) $('name').value = '';
+      $('code').value = code;
+      stopScan();
+      if (!$('name').value) lookup();
+    });
+    if (scanner !== s) { await s.stop(); s.clear(); }
+  } catch {
+    scanner = null;
+    $('status').textContent = 'Camera unavailable. Check permission, or type the barcode.';
+  }
+};
+
+$('save').onclick = () => {
+  const name = $('name').value.trim();
+  if (!name) { $('status').textContent = 'Enter a name.'; return; }
+  const item = { id: editId || Date.now(), name, code: $('code').value.trim(),
+    qty: Math.max(0, parseInt($('qty').value, 10) || 0), exp: $('exp').value };
+  items = items.filter(i => i.id !== item.id).concat(item);
+  persist();
+  $('editor').close();
+};
+
+$('del').onclick = () => {
+  items = items.filter(i => i.id !== editId);
+  persist();
+  $('editor').close();
+};
+
+$('export').onclick = async () => {
+  const cell = v => {
+    let s = String(v);
+    if (/^[=+\-@]/.test(s)) s = "'" + s;
+    return '"' + s.replaceAll('"', '""') + '"';
+  };
+  const csv = ['Name,Barcode,Quantity,Expires',
+    ...items.map(i => [i.name, i.code, i.qty, i.exp].map(cell).join(','))].join('\r\n');
+  const file = new File([csv], 'inventory.csv', { type: 'text/csv' });
+  if (navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); } catch {}
+  } else {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    a.click();
+  }
+};
+
+$('add').onclick = () => open();
+$('cancel').onclick = () => $('editor').close();
+$('editor').addEventListener('close', stopScan);
+$('lookup').onclick = lookup;
+$('search').oninput = render;
+render();
+</script>
+</body>
+</html>
